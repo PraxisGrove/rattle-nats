@@ -1,0 +1,3 @@
+module Lib {
+    // Public API specification for rattle-nats (CNCF NATS & JetStream wire protocol & wildcard router).
+}

@@ -1,0 +1,683 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-nats`: Sans-I/O CNCF NATS & JetStream wire protocol (`INFO`, `CONNECT`, `PUB`,
+//! `HPUB`, `SUB`, `UNSUB`, `MSG`, `HMSG`, `PING`, `PONG`, `+OK`, `-ERR`, `NATS/1.0` headers)
+//! and `*` / `>` hierarchical wildcard `NatsSubjectRouter`.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+pub const DEFAULT_MAX_NATS_PAYLOAD: usize = 8 * 1024 * 1024;
+pub const DEFAULT_MAX_CONTROL_LINE: usize = 16_384;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NatsError {
+    InvalidSubject,
+    ControlLineTooLong,
+    PayloadTooLarge,
+    MalformedCommand,
+    MissingPayloadTerminator,
+    MalformedHeaders,
+    InvalidUtf8,
+}
+
+// ---------------------------------------------------------------------------
+// 1. Subject Validation & `*` / `>` Wildcard Subject Router
+// ---------------------------------------------------------------------------
+
+pub fn validate_publish_subject(subject: &str) -> Result<(), NatsError> {
+    if subject.is_empty() {
+        return Err(NatsError::InvalidSubject);
+    }
+    for tok in subject.split('.') {
+        if tok.is_empty()
+            || tok == "*"
+            || tok == ">"
+            || tok.bytes().any(|b| b <= b' ' || b == 0x7F)
+        {
+            return Err(NatsError::InvalidSubject);
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_subscribe_filter(filter: &str) -> Result<(), NatsError> {
+    if filter.is_empty() {
+        return Err(NatsError::InvalidSubject);
+    }
+    let parts: Vec<&str> = filter.split('.').collect();
+    for (idx, &tok) in parts.iter().enumerate() {
+        if tok.is_empty() || tok.bytes().any(|b| b <= b' ' || b == 0x7F) {
+            return Err(NatsError::InvalidSubject);
+        }
+        if tok == ">" && idx + 1 != parts.len() {
+            return Err(NatsError::InvalidSubject);
+        }
+        if (tok.contains('*') && tok != "*") || (tok.contains('>') && tok != ">") {
+            return Err(NatsError::InvalidSubject);
+        }
+    }
+    Ok(())
+}
+
+pub fn nats_subject_matches(filter: &str, subject: &str) -> bool {
+    let f_tokens: Vec<&str> = filter.split('.').collect();
+    let s_tokens: Vec<&str> = subject.split('.').collect();
+    let mut fi = 0usize;
+    let mut si = 0usize;
+
+    while fi < f_tokens.len() {
+        let ft = f_tokens[fi];
+        if ft == ">" {
+            return si < s_tokens.len();
+        }
+        if si >= s_tokens.len() {
+            return false;
+        }
+        if ft != "*" && ft != s_tokens[si] {
+            return false;
+        }
+        fi += 1;
+        si += 1;
+    }
+    si == s_tokens.len()
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NatsSubjectRouter<T> {
+    entries: Vec<(String, T)>,
+}
+
+impl<T> NatsSubjectRouter<T> {
+    pub fn new() -> NatsSubjectRouter<T> {
+        NatsSubjectRouter {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn subscribe(&mut self, filter: &str, handler_id: T) -> Result<(), NatsError> {
+        validate_subscribe_filter(filter)?;
+        self.entries.push((String::from(filter), handler_id));
+        Ok(())
+    }
+
+    pub fn match_subject(&self, subject: &str) -> Vec<&T> {
+        if validate_publish_subject(subject).is_err() {
+            return Vec::new();
+        }
+        self.entries
+            .iter()
+            .filter(|(f, _)| nats_subject_matches(f, subject))
+            .map(|(_, v)| v)
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `NATS/1.0` Headers (`HPUB` / `HMSG`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NatsHeaders {
+    pub status_code: Option<u16>,
+    pub status_description: Option<String>,
+    pub fields: Vec<(String, String)>,
+}
+
+impl NatsHeaders {
+    pub fn new() -> NatsHeaders {
+        NatsHeaders::default()
+    }
+
+    pub fn insert(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        self.fields.push((key.into(), value.into()));
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        for (k, v) in &self.fields {
+            if k.eq_ignore_ascii_case(key) {
+                return Some(v.as_str());
+            }
+        }
+        None
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, NatsError> {
+        let mut s = String::from("NATS/1.0");
+        if let Some(code) = self.status_code {
+            s.push(' ');
+            s.push_str(&code.to_string());
+            if let Some(desc) = &self.status_description {
+                s.push(' ');
+                s.push_str(desc);
+            }
+        }
+        s.push_str("\r\n");
+        for (k, v) in &self.fields {
+            if k.is_empty()
+                || k.contains([':', '\r', '\n'])
+                || v.contains(['\r', '\n'])
+            {
+                return Err(NatsError::MalformedHeaders);
+            }
+            s.push_str(k);
+            s.push_str(": ");
+            s.push_str(v);
+            s.push_str("\r\n");
+        }
+        s.push_str("\r\n");
+        Ok(s.into_bytes())
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<NatsHeaders, NatsError> {
+        let text = core::str::from_utf8(raw).map_err(|_| NatsError::InvalidUtf8)?;
+        if !text.ends_with("\r\n\r\n") {
+            return Err(NatsError::MalformedHeaders);
+        }
+        let trimmed = &text[..text.len() - 4];
+        let mut lines = trimmed.split("\r\n");
+        let first = lines.next().ok_or(NatsError::MalformedHeaders)?;
+        if !first.starts_with("NATS/1.0") {
+            return Err(NatsError::MalformedHeaders);
+        }
+        let rest = first["NATS/1.0".len()..].trim();
+        let (status_code, status_description) = if rest.is_empty() {
+            (None, None)
+        } else {
+            let mut sp = rest.splitn(2, ' ');
+            let code_str = sp.next().ok_or(NatsError::MalformedHeaders)?;
+            let code = code_str
+                .parse::<u16>()
+                .map_err(|_| NatsError::MalformedHeaders)?;
+            let desc = sp.next().map(|d| String::from(d.trim())).filter(|d| !d.is_empty());
+            (Some(code), desc)
+        };
+
+        let mut fields = Vec::new();
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            let (k, v) = line.split_once(':').ok_or(NatsError::MalformedHeaders)?;
+            fields.push((String::from(k.trim()), String::from(v.trim())));
+        }
+        Ok(NatsHeaders {
+            status_code,
+            status_description,
+            fields,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. NATS Wire Frames & Streaming Sans-I/O `NatsFramer`
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NatsFrame {
+    Info(String),
+    Connect(String),
+    Ping,
+    Pong,
+    Ok,
+    Err(String),
+    Sub {
+        subject: String,
+        queue_group: Option<String>,
+        sid: String,
+    },
+    Unsub {
+        sid: String,
+        max_msgs: Option<u64>,
+    },
+    Pub {
+        subject: String,
+        reply_to: Option<String>,
+        payload: Vec<u8>,
+    },
+    HPub {
+        subject: String,
+        reply_to: Option<String>,
+        headers: NatsHeaders,
+        payload: Vec<u8>,
+    },
+    Msg {
+        subject: String,
+        sid: String,
+        reply_to: Option<String>,
+        payload: Vec<u8>,
+    },
+    HMsg {
+        subject: String,
+        sid: String,
+        reply_to: Option<String>,
+        headers: NatsHeaders,
+        payload: Vec<u8>,
+    },
+}
+
+impl NatsFrame {
+    pub fn encode(&self) -> Result<Vec<u8>, NatsError> {
+        let mut out = Vec::new();
+        match self {
+            NatsFrame::Info(json) => {
+                out.extend_from_slice(b"INFO ");
+                out.extend_from_slice(json.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+            NatsFrame::Connect(json) => {
+                out.extend_from_slice(b"CONNECT ");
+                out.extend_from_slice(json.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+            NatsFrame::Ping => out.extend_from_slice(b"PING\r\n"),
+            NatsFrame::Pong => out.extend_from_slice(b"PONG\r\n"),
+            NatsFrame::Ok => out.extend_from_slice(b"+OK\r\n"),
+            NatsFrame::Err(msg) => {
+                out.extend_from_slice(format!("-ERR '{msg}'\r\n").as_bytes());
+            }
+            NatsFrame::Sub {
+                subject,
+                queue_group,
+                sid,
+            } => {
+                validate_subscribe_filter(subject)?;
+                if let Some(qg) = queue_group {
+                    out.extend_from_slice(format!("SUB {subject} {qg} {sid}\r\n").as_bytes());
+                } else {
+                    out.extend_from_slice(format!("SUB {subject} {sid}\r\n").as_bytes());
+                }
+            }
+            NatsFrame::Unsub { sid, max_msgs } => {
+                if let Some(m) = max_msgs {
+                    out.extend_from_slice(format!("UNSUB {sid} {m}\r\n").as_bytes());
+                } else {
+                    out.extend_from_slice(format!("UNSUB {sid}\r\n").as_bytes());
+                }
+            }
+            NatsFrame::Pub {
+                subject,
+                reply_to,
+                payload,
+            } => {
+                validate_publish_subject(subject)?;
+                let len = payload.len();
+                if let Some(rt) = reply_to {
+                    out.extend_from_slice(format!("PUB {subject} {rt} {len}\r\n").as_bytes());
+                } else {
+                    out.extend_from_slice(format!("PUB {subject} {len}\r\n").as_bytes());
+                }
+                out.extend_from_slice(payload);
+                out.extend_from_slice(b"\r\n");
+            }
+            NatsFrame::HPub {
+                subject,
+                reply_to,
+                headers,
+                payload,
+            } => {
+                validate_publish_subject(subject)?;
+                let hdr_bytes = headers.encode()?;
+                let hlen = hdr_bytes.len();
+                let tlen = hlen + payload.len();
+                if let Some(rt) = reply_to {
+                    out.extend_from_slice(
+                        format!("HPUB {subject} {rt} {hlen} {tlen}\r\n").as_bytes(),
+                    );
+                } else {
+                    out.extend_from_slice(format!("HPUB {subject} {hlen} {tlen}\r\n").as_bytes());
+                }
+                out.extend_from_slice(&hdr_bytes);
+                out.extend_from_slice(payload);
+                out.extend_from_slice(b"\r\n");
+            }
+            NatsFrame::Msg {
+                subject,
+                sid,
+                reply_to,
+                payload,
+            } => {
+                validate_publish_subject(subject)?;
+                let len = payload.len();
+                if let Some(rt) = reply_to {
+                    out.extend_from_slice(
+                        format!("MSG {subject} {sid} {rt} {len}\r\n").as_bytes(),
+                    );
+                } else {
+                    out.extend_from_slice(format!("MSG {subject} {sid} {len}\r\n").as_bytes());
+                }
+                out.extend_from_slice(payload);
+                out.extend_from_slice(b"\r\n");
+            }
+            NatsFrame::HMsg {
+                subject,
+                sid,
+                reply_to,
+                headers,
+                payload,
+            } => {
+                validate_publish_subject(subject)?;
+                let hdr_bytes = headers.encode()?;
+                let hlen = hdr_bytes.len();
+                let tlen = hlen + payload.len();
+                if let Some(rt) = reply_to {
+                    out.extend_from_slice(
+                        format!("HMSG {subject} {sid} {rt} {hlen} {tlen}\r\n").as_bytes(),
+                    );
+                } else {
+                    out.extend_from_slice(
+                        format!("HMSG {subject} {sid} {hlen} {tlen}\r\n").as_bytes(),
+                    );
+                }
+                out.extend_from_slice(&hdr_bytes);
+                out.extend_from_slice(payload);
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+        Ok(out)
+    }
+}
+
+pub struct NatsFramer {
+    buf: Vec<u8>,
+    max_payload: usize,
+}
+
+impl Default for NatsFramer {
+    fn default() -> NatsFramer {
+        NatsFramer::new(DEFAULT_MAX_NATS_PAYLOAD)
+    }
+}
+
+impl NatsFramer {
+    pub fn new(max_payload: usize) -> NatsFramer {
+        NatsFramer {
+            buf: Vec::new(),
+            max_payload,
+        }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    pub fn next_frame(&mut self) -> Result<Option<NatsFrame>, NatsError> {
+        let Some(crlf_pos) = self.buf.windows(2).position(|w| w == b"\r\n") else {
+            if self.buf.len() > DEFAULT_MAX_CONTROL_LINE {
+                return Err(NatsError::ControlLineTooLong);
+            }
+            return Ok(None);
+        };
+        if crlf_pos > DEFAULT_MAX_CONTROL_LINE {
+            return Err(NatsError::ControlLineTooLong);
+        }
+        let line = core::str::from_utf8(&self.buf[..crlf_pos])
+            .map_err(|_| NatsError::InvalidUtf8)?;
+        let mut ws = line.split_whitespace();
+        let Some(op) = ws.next() else {
+            self.buf.drain(..crlf_pos + 2);
+            return Err(NatsError::MalformedCommand);
+        };
+
+        if op.eq_ignore_ascii_case("PING") {
+            self.buf.drain(..crlf_pos + 2);
+            return Ok(Some(NatsFrame::Ping));
+        }
+        if op.eq_ignore_ascii_case("PONG") {
+            self.buf.drain(..crlf_pos + 2);
+            return Ok(Some(NatsFrame::Pong));
+        }
+        if op.eq_ignore_ascii_case("+OK") {
+            self.buf.drain(..crlf_pos + 2);
+            return Ok(Some(NatsFrame::Ok));
+        }
+        if op.eq_ignore_ascii_case("-ERR") {
+            let rest = line[4..].trim().trim_matches('\'').trim_matches('"');
+            let err_msg = String::from(rest);
+            self.buf.drain(..crlf_pos + 2);
+            return Ok(Some(NatsFrame::Err(err_msg)));
+        }
+        if op.eq_ignore_ascii_case("INFO") {
+            let json = String::from(line[4..].trim());
+            self.buf.drain(..crlf_pos + 2);
+            return Ok(Some(NatsFrame::Info(json)));
+        }
+        if op.eq_ignore_ascii_case("CONNECT") {
+            let json = String::from(line[7..].trim());
+            self.buf.drain(..crlf_pos + 2);
+            return Ok(Some(NatsFrame::Connect(json)));
+        }
+        if op.eq_ignore_ascii_case("SUB") {
+            let args: Vec<&str> = ws.collect();
+            let frame = match args.as_slice() {
+                [subj, sid] => {
+                    validate_subscribe_filter(subj)?;
+                    NatsFrame::Sub {
+                        subject: String::from(*subj),
+                        queue_group: None,
+                        sid: String::from(*sid),
+                    }
+                }
+                [subj, qg, sid] => {
+                    validate_subscribe_filter(subj)?;
+                    NatsFrame::Sub {
+                        subject: String::from(*subj),
+                        queue_group: Some(String::from(*qg)),
+                        sid: String::from(*sid),
+                    }
+                }
+                _ => return Err(NatsError::MalformedCommand),
+            };
+            self.buf.drain(..crlf_pos + 2);
+            return Ok(Some(frame));
+        }
+        if op.eq_ignore_ascii_case("UNSUB") {
+            let args: Vec<&str> = ws.collect();
+            let frame = match args.as_slice() {
+                [sid] => NatsFrame::Unsub {
+                    sid: String::from(*sid),
+                    max_msgs: None,
+                },
+                [sid, max_s] => {
+                    let m = max_s.parse::<u64>().map_err(|_| NatsError::MalformedCommand)?;
+                    NatsFrame::Unsub {
+                        sid: String::from(*sid),
+                        max_msgs: Some(m),
+                    }
+                }
+                _ => return Err(NatsError::MalformedCommand),
+            };
+            self.buf.drain(..crlf_pos + 2);
+            return Ok(Some(frame));
+        }
+
+        // Payload-carrying frames (`PUB`, `HPUB`, `MSG`, `HMSG`)
+        let args: Vec<String> = ws.map(String::from).collect();
+        let upper = op.to_ascii_uppercase();
+        match upper.as_str() {
+            "PUB" => {
+                let (subj, rt, len_s) = match args.as_slice() {
+                    [s, l] => (s.clone(), None, l.as_str()),
+                    [s, r, l] => (s.clone(), Some(r.clone()), l.as_str()),
+                    _ => return Err(NatsError::MalformedCommand),
+                };
+                validate_publish_subject(&subj)?;
+                let plen = len_s
+                    .parse::<usize>()
+                    .map_err(|_| NatsError::MalformedCommand)?;
+                let Some(payload) = self.consume_payload(crlf_pos + 2, plen)? else {
+                    return Ok(None);
+                };
+                Ok(Some(NatsFrame::Pub {
+                    subject: subj,
+                    reply_to: rt,
+                    payload,
+                }))
+            }
+            "HPUB" => {
+                let (subj, rt, h_s, t_s) = match args.as_slice() {
+                    [s, h, t] => (s.clone(), None, h.as_str(), t.as_str()),
+                    [s, r, h, t] => (s.clone(), Some(r.clone()), h.as_str(), t.as_str()),
+                    _ => return Err(NatsError::MalformedCommand),
+                };
+                validate_publish_subject(&subj)?;
+                let hlen = h_s.parse::<usize>().map_err(|_| NatsError::MalformedCommand)?;
+                let tlen = t_s.parse::<usize>().map_err(|_| NatsError::MalformedCommand)?;
+                if hlen > tlen {
+                    return Err(NatsError::MalformedHeaders);
+                }
+                let Some(total) = self.consume_payload(crlf_pos + 2, tlen)? else {
+                    return Ok(None);
+                };
+                let headers = NatsHeaders::decode(&total[..hlen])?;
+                Ok(Some(NatsFrame::HPub {
+                    subject: subj,
+                    reply_to: rt,
+                    headers,
+                    payload: total[hlen..].to_vec(),
+                }))
+            }
+            "MSG" => {
+                let (subj, sid, rt, len_s) = match args.as_slice() {
+                    [s, id, l] => (s.clone(), id.clone(), None, l.as_str()),
+                    [s, id, r, l] => (s.clone(), id.clone(), Some(r.clone()), l.as_str()),
+                    _ => return Err(NatsError::MalformedCommand),
+                };
+                validate_publish_subject(&subj)?;
+                let plen = len_s
+                    .parse::<usize>()
+                    .map_err(|_| NatsError::MalformedCommand)?;
+                let Some(payload) = self.consume_payload(crlf_pos + 2, plen)? else {
+                    return Ok(None);
+                };
+                Ok(Some(NatsFrame::Msg {
+                    subject: subj,
+                    sid,
+                    reply_to: rt,
+                    payload,
+                }))
+            }
+            "HMSG" => {
+                let (subj, sid, rt, h_s, t_s) = match args.as_slice() {
+                    [s, id, h, t] => (s.clone(), id.clone(), None, h.as_str(), t.as_str()),
+                    [s, id, r, h, t] => {
+                        (s.clone(), id.clone(), Some(r.clone()), h.as_str(), t.as_str())
+                    }
+                    _ => return Err(NatsError::MalformedCommand),
+                };
+                validate_publish_subject(&subj)?;
+                let hlen = h_s.parse::<usize>().map_err(|_| NatsError::MalformedCommand)?;
+                let tlen = t_s.parse::<usize>().map_err(|_| NatsError::MalformedCommand)?;
+                if hlen > tlen {
+                    return Err(NatsError::MalformedHeaders);
+                }
+                let Some(total) = self.consume_payload(crlf_pos + 2, tlen)? else {
+                    return Ok(None);
+                };
+                let headers = NatsHeaders::decode(&total[..hlen])?;
+                Ok(Some(NatsFrame::HMsg {
+                    subject: subj,
+                    sid,
+                    reply_to: rt,
+                    headers,
+                    payload: total[hlen..].to_vec(),
+                }))
+            }
+            _ => Err(NatsError::MalformedCommand),
+        }
+    }
+
+    fn consume_payload(
+        &mut self,
+        body_start: usize,
+        len: usize,
+    ) -> Result<Option<Vec<u8>>, NatsError> {
+        if len > self.max_payload {
+            return Err(NatsError::PayloadTooLarge);
+        }
+        let needed = body_start
+            .checked_add(len)
+            .and_then(|n| n.checked_add(2))
+            .ok_or(NatsError::PayloadTooLarge)?;
+        if self.buf.len() < needed {
+            return Ok(None);
+        }
+        if &self.buf[body_start + len..needed] != b"\r\n" {
+            return Err(NatsError::MissingPayloadTerminator);
+        }
+        let payload = self.buf[body_start..body_start + len].to_vec();
+        self.buf.drain(..needed);
+        Ok(Some(payload))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nats_wire_frames_hpub_hmsg_jetstream_headers_and_wildcard_router() {
+        let mut router = NatsSubjectRouter::new();
+        router.subscribe("market.*.trades", 10).unwrap();
+        router.subscribe("market.>", 20).unwrap();
+        router.subscribe("market.MODEL_A.klines.1m", 30).unwrap();
+
+        assert_eq!(router.match_subject("market.MODEL_A.trades"), vec![&10, &20]);
+        assert_eq!(
+            router.match_subject("market.MODEL_A.klines.1m"),
+            vec![&20, &30]
+        );
+        assert!(router.subscribe("market.>.bad", 99).is_err());
+
+        let mut hdrs = NatsHeaders::new();
+        hdrs.insert("Nats-Msg-Id", "fill-1001");
+        hdrs.insert("Traceparent", "00-aa-bb-01");
+
+        let frames = vec![
+            NatsFrame::Info(String::from("{\"server_id\":\"N1\",\"headers\":true}")),
+            NatsFrame::Connect(String::from("{\"verbose\":false,\"headers\":true}")),
+            NatsFrame::Sub {
+                subject: String::from("market.*.trades"),
+                queue_group: Some(String::from("workers")),
+                sid: String::from("1"),
+            },
+            NatsFrame::HPub {
+                subject: String::from("market.MODEL_A.trades"),
+                reply_to: Some(String::from("_INBOX.42")),
+                headers: hdrs.clone(),
+                payload: b"{\"price\":8200}".to_vec(),
+            },
+            NatsFrame::HMsg {
+                subject: String::from("market.MODEL_A.trades"),
+                sid: String::from("1"),
+                reply_to: None,
+                headers: NatsHeaders {
+                    status_code: Some(100),
+                    status_description: Some(String::from("Idle Heartbeat")),
+                    fields: Vec::new(),
+                },
+                payload: Vec::new(),
+            },
+            NatsFrame::Ping,
+            NatsFrame::Pong,
+        ];
+
+        let mut stream = Vec::new();
+        for f in &frames {
+            stream.extend_from_slice(&f.encode().unwrap());
+        }
+
+        let mut framer = NatsFramer::default();
+        let mut decoded = Vec::new();
+        for ch in stream.chunks(7) {
+            framer.feed(ch);
+            while let Some(fr) = framer.next_frame().unwrap() {
+                decoded.push(fr);
+            }
+        }
+        assert_eq!(decoded, frames);
+    }
+}
